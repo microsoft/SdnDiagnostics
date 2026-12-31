@@ -1102,12 +1102,16 @@ function Select-SdnGatewayIPv4Route {
         }
     }
 
-    $longestPrefix = ($matchingRoutes | Measure-Object -Property PrefixLength -Maximum).Maximum
-    $bestPrefixRoutes = @($matchingRoutes | Where-Object { $_.PrefixLength -eq $longestPrefix })
     $matchingPaths = @()
-    $unassociatedRoutes = @()
-    foreach ($matchingRoute in $bestPrefixRoutes) {
+    $uncertainRoutes = @()
+    foreach ($matchingRoute in $matchingRoutes) {
         $route = $matchingRoute.Route
+        $routeState = [string]$route.State
+        $routeStateUsable = $routeState -notin @('Dead', 'Invalid', 'Unreachable')
+        $routeMetric = 0
+        if ($null -ne $route.RouteMetric) {
+            $routeMetric = [int]$route.RouteMetric
+        }
         $interfaces = @(
             $IPInterfaces | Where-Object {
                 [int]$_.InterfaceIndex -eq [int]$route.InterfaceIndex -and
@@ -1116,19 +1120,31 @@ function Select-SdnGatewayIPv4Route {
             }
         )
         if ($interfaces.Count -eq 0) {
-            $unassociatedRoutes += $route
+            # A route whose state is already known to be unusable cannot win, even without its interface.
+            if ($routeStateUsable) {
+                $uncertainRoutes += [PSCustomObject]@{
+                    Route = $route
+                    DestinationPrefix = [string]$route.DestinationPrefix
+                    NextHop = [string]$route.NextHop
+                    InterfaceIndex = [int]$route.InterfaceIndex
+                    RouteMetric = $route.RouteMetric
+                    InterfaceMetric = $null
+                    EffectiveMetric = $null
+                    MinimumEffectiveMetric = $routeMetric
+                    PrefixLength = $matchingRoute.PrefixLength
+                    Eligible = $null
+                    ConnectionState = $null
+                    RouteState = $routeState
+                    AssociationStatus = 'InterfaceUnavailable'
+                }
+            }
+            continue
         }
         foreach ($ipInterface in $interfaces) {
             $connectionState = [string]$ipInterface.ConnectionState
-            $routeState = [string]$route.State
-            $eligible = $connectionState -notin @('Disconnected', 'Down') -and $routeState -notin @('Dead', 'Invalid', 'Unreachable')
             $interfaceMetric = 0
             if ($null -ne $ipInterface.InterfaceMetric) {
                 $interfaceMetric = [int]$ipInterface.InterfaceMetric
-            }
-            $routeMetric = 0
-            if ($null -ne $route.RouteMetric) {
-                $routeMetric = [int]$route.RouteMetric
             }
 
             $matchingPaths += [PSCustomObject]@{
@@ -1141,53 +1157,55 @@ function Select-SdnGatewayIPv4Route {
                 InterfaceMetric = $interfaceMetric
                 EffectiveMetric = $routeMetric + $interfaceMetric
                 PrefixLength = $matchingRoute.PrefixLength
-                Eligible = $eligible
+                Eligible = $routeStateUsable -and $connectionState -notin @('Disconnected', 'Down')
                 ConnectionState = $connectionState
                 RouteState = $routeState
             }
         }
     }
 
-    if ($unassociatedRoutes.Count -gt 0 -or $matchingPaths.Count -eq 0) {
-        $candidatePaths = @($matchingPaths) + @($unassociatedRoutes | ForEach-Object {
-                [PSCustomObject]@{
-                    Route = $_
-                    DestinationPrefix = [string]$_.DestinationPrefix
-                    NextHop = [string]$_.NextHop
-                    InterfaceIndex = [int]$_.InterfaceIndex
-                    RouteMetric = $_.RouteMetric
-                    InterfaceMetric = $null
-                    EffectiveMetric = $null
-                    PrefixLength = $longestPrefix
-                    Eligible = $null
-                    ConnectionState = $null
-                    RouteState = [string]$_.State
-                    AssociationStatus = 'InterfaceUnavailable'
-                }
-            })
-        return [PSCustomObject]@{
-            Status = 'Unknown'
-            ReasonCode = 'RouteInterfaceAssociationUnavailable'
-            SelectedRoute = $null
-            SelectedInterface = $null
-            CandidatePaths = $candidatePaths
-        }
-    }
-
-    $bestPrefixPaths = @($matchingPaths)
-    $eligiblePaths = @($bestPrefixPaths | Where-Object { $_.Eligible })
+    $eligiblePaths = @($matchingPaths | Where-Object { $_.Eligible })
     if ($eligiblePaths.Count -eq 0) {
+        if ($uncertainRoutes.Count -gt 0) {
+            return [PSCustomObject]@{
+                Status = 'Unknown'
+                ReasonCode = 'RouteInterfaceAssociationUnavailable'
+                SelectedRoute = $null
+                SelectedInterface = $null
+                CandidatePaths = @($matchingPaths) + @($uncertainRoutes)
+            }
+        }
         return [PSCustomObject]@{
             Status = 'Unknown'
             ReasonCode = 'NoUsableRoute'
             SelectedRoute = $null
             SelectedInterface = $null
-            CandidatePaths = $bestPrefixPaths
+            CandidatePaths = @($matchingPaths)
         }
     }
 
-    $bestMetric = ($eligiblePaths | Measure-Object -Property EffectiveMetric -Minimum).Minimum
-    $bestPaths = @($eligiblePaths | Where-Object { $_.EffectiveMetric -eq $bestMetric })
+    $longestPrefix = ($eligiblePaths | Measure-Object -Property PrefixLength -Maximum).Maximum
+    $bestPrefixPaths = @($eligiblePaths | Where-Object { $_.PrefixLength -eq $longestPrefix })
+    $bestMetric = ($bestPrefixPaths | Measure-Object -Property EffectiveMetric -Minimum).Minimum
+    $bestPaths = @($bestPrefixPaths | Where-Object { $_.EffectiveMetric -eq $bestMetric })
+
+    # An unassociated route's interface metric is unknown, so its route metric is the lowest defensible bound.
+    $competingUncertainRoutes = @(
+        $uncertainRoutes | Where-Object {
+            $_.PrefixLength -gt $longestPrefix -or
+            ($_.PrefixLength -eq $longestPrefix -and $_.MinimumEffectiveMetric -le $bestMetric)
+        }
+    )
+    if ($competingUncertainRoutes.Count -gt 0) {
+        return [PSCustomObject]@{
+            Status = 'Unknown'
+            ReasonCode = 'RouteInterfaceAssociationUnavailable'
+            SelectedRoute = $null
+            SelectedInterface = $null
+            CandidatePaths = @($bestPaths) + @($competingUncertainRoutes)
+        }
+    }
+
     $distinctPaths = @($bestPaths | Group-Object {
             '{0}|{1}|{2}' -f $_.InterfaceIndex, $_.NextHop, $_.DestinationPrefix
         } | ForEach-Object { $_.Group[0] })
@@ -1427,6 +1445,7 @@ function Test-SdnGatewayPeerNextHopArp {
         return $sdnHealthTest
     }
 
+    $peerStates = @()
     foreach ($peer in $peers) {
         $record = [ordered]@{
             ComputerName = $env:COMPUTERNAME
@@ -1464,13 +1483,28 @@ function Test-SdnGatewayPeerNextHopArp {
             Confidence = 'Local gateway state only; this test does not identify a switch, physical port, or packet-drop location.'
             CollectionErrors = @()
         }
+        $peerState = @{
+            Peer = $peer
+            Record = $record
+            CompartmentId = $null
+            DomainExpectedActive = $false
+            Prepared = $false
+            Sampling = $false
+            PathKey = $null
+            RouteKey = $null
+            SampleRecords = @()
+            RouteFailure = $null
+            PathChanged = $false
+            CollectionFailed = $false
+            IncludeCollectionErrors = $false
+        }
+        $peerStates += $peerState
 
         try {
             $parsedPeer = [System.Net.IPAddress]::Parse($peer.PeerIPAddress)
             if ($parsedPeer.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
                 $record.Result = 'NotApplicable'
                 $record.ReasonCode = 'IPv6OutsideScope'
-                $peerResults += [PSCustomObject]$record
                 continue
             }
 
@@ -1482,7 +1516,6 @@ function Test-SdnGatewayPeerNextHopArp {
             if ($matchingDomains.Count -ne 1) {
                 $record.ReasonCode = 'RoutingDomainUnknownOrAmbiguous'
                 $record.CollectionErrors += "The peer did not map to exactly one local routing domain."
-                $peerResults += [PSCustomObject]$record
                 continue
             }
 
@@ -1494,7 +1527,6 @@ function Test-SdnGatewayPeerNextHopArp {
             if (-not [guid]::TryParse($domain.RoutingDomainID, [ref]$guid)) {
                 $record.ReasonCode = 'RoutingDomainCompartmentIdUnavailable'
                 $record.CollectionErrors += 'The local routing-domain identifier is not a GUID.'
-                $peerResults += [PSCustomObject]$record
                 continue
             }
 
@@ -1508,7 +1540,6 @@ function Test-SdnGatewayPeerNextHopArp {
             if ($matchingCompartments.Count -ne 1) {
                 $record.ReasonCode = 'CompartmentMappingUnknownOrAmbiguous'
                 $record.CollectionErrors += 'The routing domain did not map to exactly one local network compartment.'
-                $peerResults += [PSCustomObject]$record
                 continue
             }
 
@@ -1531,7 +1562,6 @@ function Test-SdnGatewayPeerNextHopArp {
             if ($sourceInterfaces.Count -ne 1) {
                 $record.ReasonCode = 'BgpSourceCompartmentUnknownOrAmbiguous'
                 $record.CollectionErrors += 'The BGP source address did not map to exactly one interface in the routing-domain compartment.'
-                $peerResults += [PSCustomObject]$record
                 continue
             }
             $record.BgpLocalInterfaceIndex = [int]$sourceInterfaces[0].InterfaceIndex
@@ -1540,61 +1570,83 @@ function Test-SdnGatewayPeerNextHopArp {
             if ($domain.RoutingStatus -match 'Stopped|Disabled|Passive' -or $peer.OperationMode -match 'Passive') {
                 $record.Result = 'NotApplicable'
                 $record.ReasonCode = 'PeerOrDomainNotExpectedToConnect'
-                $peerResults += [PSCustomObject]$record
                 continue
             }
-            $domainExpectedActive = $domain.RoutingStatus -match 'Enabled|Started|Running|Active'
 
-            $samplePathKey = $null
-            $sampleRouteKey = $null
-            $samplePathChanged = $false
-            $sampleRecords = @()
-            $routeFailure = $null
-            for ($sampleIndex = 0; $sampleIndex -lt $SampleCount; $sampleIndex++) {
-                if ($sampleIndex -eq 0 -and $SettlingPeriodSeconds -gt 0) {
-                    Start-Sleep -Seconds $SettlingPeriodSeconds
-                }
-                elseif ($sampleIndex -gt 0 -and $SampleIntervalSeconds -gt 0) {
-                    Start-Sleep -Seconds $SampleIntervalSeconds
-                }
+            $peerState.CompartmentId = [int]$compartment.CompartmentId
+            $peerState.DomainExpectedActive = $domain.RoutingStatus -match 'Enabled|Started|Running|Active'
+            $peerState.Prepared = $true
+            $peerState.Sampling = $true
+        }
+        catch {
+            $_ | Trace-Exception
+            $_ | Write-Error -ErrorAction Continue
+            $record.Result = 'UNKNOWN'
+            $record.ReasonCode = 'CollectionError'
+            $record.CollectionErrors += $_.Exception.Message
+            $peerState.IncludeCollectionErrors = $true
+        }
+    }
 
+    # All peers share one settling delay and one interval per subsequent round. Neighbor observations are shared
+    # only within a round and only between peers whose selected path uses the same compartment, interface and target.
+    for ($sampleIndex = 0; $sampleIndex -lt $SampleCount; $sampleIndex++) {
+        $activeStates = @($peerStates | Where-Object { $_.Sampling })
+        if ($activeStates.Count -eq 0) {
+            break
+        }
+
+        if ($sampleIndex -eq 0) {
+            if ($SettlingPeriodSeconds -gt 0) {
+                Start-Sleep -Seconds $SettlingPeriodSeconds
+            }
+        }
+        elseif ($SampleIntervalSeconds -gt 0) {
+            Start-Sleep -Seconds $SampleIntervalSeconds
+        }
+
+        $neighborObservations = @{}
+        foreach ($peerState in $activeStates) {
+            $peer = $peerState.Peer
+            $record = $peerState.Record
+            $compartmentId = $peerState.CompartmentId
+            try {
                 $routes = @(
-                    Get-NetRoute -AddressFamily IPv4 -CompartmentId $compartment.CompartmentId `
+                    Get-NetRoute -AddressFamily IPv4 -CompartmentId $compartmentId `
                         -PolicyStore ActiveStore -ErrorAction Stop
                 )
                 $ipInterfaces = @(
-                    Get-NetIPInterface -AddressFamily IPv4 -CompartmentId $compartment.CompartmentId -ErrorAction Stop
+                    Get-NetIPInterface -AddressFamily IPv4 -CompartmentId $compartmentId -ErrorAction Stop
                 )
                 $selection = Select-SdnGatewayIPv4Route -PeerIPAddress $peer.PeerIPAddress `
-                    -CompartmentId $compartment.CompartmentId -Routes $routes -IPInterfaces $ipInterfaces
+                    -CompartmentId $compartmentId -Routes $routes -IPInterfaces $ipInterfaces
                 $record.RouteSelectionStatus = $selection.Status
                 $record.CandidatePaths = $selection.CandidatePaths
 
-                if ($selection.Status -eq 'RouteMissing') {
-                    $routeFailure = 'RouteMissing'
-                    break
-                }
                 if ($selection.Status -ne 'Selected') {
-                    $routeFailure = $selection.ReasonCode
-                    break
+                    $peerState.RouteFailure = [string]$selection.ReasonCode
+                    $peerState.Sampling = $false
+                    continue
                 }
 
                 $route = $selection.SelectedRoute
                 $egressInterfaces = @(
                     Get-NetIPInterface -AssociatedRoute $route -IncludeAllCompartments -ErrorAction Stop |
-                        Where-Object { [int]$_.CompartmentId -eq [int]$compartment.CompartmentId }
+                        Where-Object { [int]$_.CompartmentId -eq $compartmentId }
                 )
                 if ($egressInterfaces.Count -ne 1 -or
                     [int]$egressInterfaces[0].InterfaceIndex -ne [int]$route.InterfaceIndex) {
-                    $routeFailure = 'EgressInterfaceUnknownOrAmbiguous'
-                    break
+                    $peerState.RouteFailure = 'EgressInterfaceUnknownOrAmbiguous'
+                    $peerState.Sampling = $false
+                    continue
                 }
                 $egressInterface = $egressInterfaces[0]
                 $nextHop = [string]$route.NextHop
                 [System.Net.IPAddress]$nextHopAddress = $null
                 if (-not [System.Net.IPAddress]::TryParse($nextHop, [ref]$nextHopAddress)) {
-                    $routeFailure = 'InvalidRouteNextHop'
-                    break
+                    $peerState.RouteFailure = 'InvalidRouteNextHop'
+                    $peerState.Sampling = $false
+                    continue
                 }
                 if ($nextHop -eq '0.0.0.0') {
                     $arpTarget = [string]$peer.PeerIPAddress
@@ -1621,25 +1673,25 @@ function Test-SdnGatewayPeerNextHopArp {
                     $record.InterfaceIndex = [int]$egressInterface.InterfaceIndex
                     $record.InterfaceAlias = [string]$egressInterface.InterfaceAlias
                     $record.InterfaceConnectionState = [string]$egressInterface.ConnectionState
-                    break
+                    $peerState.Sampling = $false
+                    continue
                 }
                 if ($arpPathClassification -ne 'EthernetArp') {
-                    $routeFailure = 'InterfaceTypeOrNeighborDiscoveryUnknown'
-                    break
+                    $peerState.RouteFailure = 'InterfaceTypeOrNeighborDiscoveryUnknown'
+                    $peerState.Sampling = $false
+                    continue
                 }
 
-                $currentPathKey = '{0}|{1}|{2}' -f $compartment.CompartmentId, $egressInterface.InterfaceIndex, $arpTarget
+                $currentPathKey = '{0}|{1}|{2}' -f $compartmentId, $egressInterface.InterfaceIndex, $arpTarget
                 $currentRouteKey = '{0}|{1}|{2}' -f $route.DestinationPrefix, $nextHop, $egressInterface.InterfaceIndex
-                if ($null -ne $samplePathKey -and $samplePathKey -ne $currentPathKey) {
-                    $samplePathChanged = $true
-                    break
+                if (($null -ne $peerState.PathKey -and $peerState.PathKey -ne $currentPathKey) -or
+                    ($null -ne $peerState.RouteKey -and $peerState.RouteKey -ne $currentRouteKey)) {
+                    $peerState.PathChanged = $true
+                    $peerState.Sampling = $false
+                    continue
                 }
-                if ($null -ne $sampleRouteKey -and $sampleRouteKey -ne $currentRouteKey) {
-                    $samplePathChanged = $true
-                    break
-                }
-                $samplePathKey = $currentPathKey
-                $sampleRouteKey = $currentRouteKey
+                $peerState.PathKey = $currentPathKey
+                $peerState.RouteKey = $currentRouteKey
 
                 $record.DestinationPrefix = [string]$route.DestinationPrefix
                 $record.RouteNextHop = $nextHop
@@ -1660,104 +1712,136 @@ function Test-SdnGatewayPeerNextHopArp {
                         ForEach-Object { [string]$_.IPAddress }
                 )
 
-                $neighbors = @(
-                    Get-NetNeighbor -AssociatedIPInterface $egressInterface -IncludeAllCompartments -ErrorAction Stop |
-                        Where-Object { [string]$_.IPAddress -eq $arpTarget }
-                )
-                $sample = [ordered]@{
-                    TimestampUtc = [System.DateTime]::UtcNow
-                    State = 'NotObserved'
-                    LinkLayerAddress = $null
-                    ObservationStatus = 'Observed'
+                if (-not $neighborObservations.ContainsKey($currentPathKey)) {
+                    try {
+                        $neighbors = @(
+                            Get-NetNeighbor -AssociatedIPInterface $egressInterface -IncludeAllCompartments -ErrorAction Stop |
+                                Where-Object { [string]$_.IPAddress -eq $arpTarget }
+                        )
+                        $sample = [ordered]@{
+                            TimestampUtc = [System.DateTime]::UtcNow
+                            State = 'NotObserved'
+                            LinkLayerAddress = $null
+                            ObservationStatus = 'Observed'
+                        }
+                        if ($neighbors.Count -gt 1) {
+                            $sample.State = 'Inconsistent'
+                            $sample.ObservationStatus = 'DuplicateNeighborEntries'
+                        }
+                        elseif ($neighbors.Count -eq 1) {
+                            $sample.State = [string]$neighbors[0].State
+                            $sample.LinkLayerAddress = [string]$neighbors[0].LinkLayerAddress
+                        }
+                        $neighborObservations[$currentPathKey] = @{ Sample = [PSCustomObject]$sample; Error = $null }
+                    }
+                    catch {
+                        $_ | Trace-Exception
+                        $_ | Write-Error -ErrorAction Continue
+                        $neighborObservations[$currentPathKey] = @{ Sample = $null; Error = $_.Exception.Message }
+                    }
                 }
-                if ($neighbors.Count -gt 1) {
-                    $sample.State = 'Inconsistent'
-                    $sample.ObservationStatus = 'DuplicateNeighborEntries'
-                }
-                elseif ($neighbors.Count -eq 1) {
-                    $sample.State = [string]$neighbors[0].State
-                    $sample.LinkLayerAddress = [string]$neighbors[0].LinkLayerAddress
-                }
-                $sampleRecords += [PSCustomObject]$sample
-            }
 
-            if ($routeFailure) {
-                if ($routeFailure -eq 'RouteMissing') {
+                $observation = $neighborObservations[$currentPathKey]
+                if ($null -ne $observation.Error) {
+                    $record.CollectionErrors += $observation.Error
+                    $peerState.CollectionFailed = $true
+                    $peerState.Sampling = $false
+                    continue
+                }
+                $peerState.SampleRecords += $observation.Sample
+            }
+            catch {
+                $_ | Trace-Exception
+                $_ | Write-Error -ErrorAction Continue
+                $record.CollectionErrors += $_.Exception.Message
+                $peerState.CollectionFailed = $true
+                $peerState.Sampling = $false
+            }
+        }
+    }
+
+    foreach ($peerState in $peerStates) {
+        $record = $peerState.Record
+        $peer = $peerState.Peer
+        if ($peerState.Prepared) {
+            $sampleRecords = @($peerState.SampleRecords)
+            $record.SampleHistoryUtc = $sampleRecords
+            $peerState.IncludeCollectionErrors = $true
+
+            if ($peerState.CollectionFailed) {
+                $record.Result = 'UNKNOWN'
+                $record.ReasonCode = 'CollectionError'
+            }
+            elseif ($peerState.RouteFailure) {
+                $peerState.IncludeCollectionErrors = $false
+                if ($peerState.RouteFailure -eq 'RouteMissing') {
                     $record.Result = 'FAIL'
                     $record.ReasonCode = 'RouteMissing'
                 }
                 else {
                     $record.Result = 'UNKNOWN'
-                    $record.ReasonCode = [string]$routeFailure
+                    $record.ReasonCode = [string]$peerState.RouteFailure
                 }
-                $peerResults += [PSCustomObject]$record
-                continue
             }
-            if ($record.Result -eq 'NotApplicable') {
-                $peerResults += [PSCustomObject]$record
-                continue
+            elseif ($record.Result -eq 'NotApplicable') {
+                $peerState.IncludeCollectionErrors = $false
             }
-            if ($samplePathChanged) {
+            elseif ($peerState.PathChanged) {
+                $peerState.IncludeCollectionErrors = $false
                 $record.Result = 'UNKNOWN'
                 $record.ReasonCode = 'AssociationChangedDuringSampling'
-                $record.SampleHistoryUtc = $sampleRecords
-                $peerResults += [PSCustomObject]$record
-                continue
             }
-
-            $record.SampleHistoryUtc = $sampleRecords
-            $states = @($sampleRecords | ForEach-Object { $_.State })
-            $record.NeighborState = $states[-1]
-            $record.LinkLayerAddress = $sampleRecords[-1].LinkLayerAddress
-            $mac = [string]$record.LinkLayerAddress
-            $validMac = $mac -match '^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'
-            if ($validMac) {
-                $firstMacByte = [Convert]::ToInt32($mac.Substring(0, 2), 16)
-                $validMac = (($firstMacByte -band 1) -eq 0) -and $mac -notmatch '^(00[:-]){5}00$'
-            }
-
-            $unresolved = @($states | Where-Object { $_ -in @('Incomplete', 'Unreachable') })
-            if ($SampleCount -ge 2 -and $sampleRecords.Count -eq $SampleCount -and $unresolved.Count -eq $SampleCount) {
-                if ($peer.ConnectivityStatus -ieq 'Connected') {
-                    $record.Result = 'WARNING'
-                    $record.ReasonCode = 'UnresolvedNeighborPeerReportedConnected'
-                }
-                elseif ($domainExpectedActive -and $peer.ConnectivityStatus -match '^(Disconnected|NotConnected|Connecting|Idle)$') {
-                    $record.Result = 'FAIL'
-                    $record.ReasonCode = 'PersistentUnresolvedNextHop'
-                    $record.Finding = "The selected IPv4 next-hop neighbor for BGP peer $($peer.PeerIPAddress) remains $($record.NeighborState) on interface $($record.InterfaceIndex) in compartment $($record.CompartmentId). This may block peer connectivity; local gateway state does not identify an upstream fault."
-                }
-                else {
-                    $record.Result = 'WARNING'
-                    $record.ReasonCode = 'UnresolvedNeighborPeerStateUnknown'
-                }
-            }
-            elseif ($unresolved.Count -gt 0) {
-                $record.Result = 'WARNING'
-                $record.ReasonCode = 'TransientOrMixedUnresolvedNeighbor'
-            }
-            elseif ($states -contains 'NotObserved') {
+            elseif ($sampleRecords.Count -eq 0) {
                 $record.Result = 'UNKNOWN'
                 $record.ReasonCode = 'NeighborNotObserved'
             }
-            elseif (@($states | Where-Object { $_ -in @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent') }).Count -eq $states.Count -and $validMac) {
-                $record.Result = 'PASS'
-                $record.ReasonCode = 'NeighborHasValidMac'
-            }
             else {
-                $record.Result = 'UNKNOWN'
-                $record.ReasonCode = 'NeighborStateOrMacInconsistent'
+                $states = @($sampleRecords | ForEach-Object { $_.State })
+                $record.NeighborState = $states[-1]
+                $record.LinkLayerAddress = $sampleRecords[-1].LinkLayerAddress
+                $mac = [string]$record.LinkLayerAddress
+                $validMac = $mac -match '^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'
+                if ($validMac) {
+                    $firstMacByte = [Convert]::ToInt32($mac.Substring(0, 2), 16)
+                    $validMac = (($firstMacByte -band 1) -eq 0) -and $mac -notmatch '^(00[:-]){5}00$'
+                }
+
+                $unresolved = @($states | Where-Object { $_ -in @('Incomplete', 'Unreachable') })
+                if ($SampleCount -ge 2 -and $sampleRecords.Count -eq $SampleCount -and $unresolved.Count -eq $SampleCount) {
+                    if ($peer.ConnectivityStatus -ieq 'Connected') {
+                        $record.Result = 'WARNING'
+                        $record.ReasonCode = 'UnresolvedNeighborPeerReportedConnected'
+                    }
+                    elseif ($peerState.DomainExpectedActive -and $peer.ConnectivityStatus -match '^(Disconnected|NotConnected|Connecting|Idle)$') {
+                        $record.Result = 'FAIL'
+                        $record.ReasonCode = 'PersistentUnresolvedNextHop'
+                        $record.Finding = "The selected IPv4 next-hop neighbor for BGP peer $($peer.PeerIPAddress) remains $($record.NeighborState) on interface $($record.InterfaceIndex) in compartment $($record.CompartmentId). This may block peer connectivity; local gateway state does not identify an upstream fault."
+                    }
+                    else {
+                        $record.Result = 'WARNING'
+                        $record.ReasonCode = 'UnresolvedNeighborPeerStateUnknown'
+                    }
+                }
+                elseif ($unresolved.Count -gt 0) {
+                    $record.Result = 'WARNING'
+                    $record.ReasonCode = 'TransientOrMixedUnresolvedNeighbor'
+                }
+                elseif ($states -contains 'NotObserved') {
+                    $record.Result = 'UNKNOWN'
+                    $record.ReasonCode = 'NeighborNotObserved'
+                }
+                elseif (@($states | Where-Object { $_ -in @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent') }).Count -eq $states.Count -and $validMac) {
+                    $record.Result = 'PASS'
+                    $record.ReasonCode = 'NeighborHasValidMac'
+                }
+                else {
+                    $record.Result = 'UNKNOWN'
+                    $record.ReasonCode = 'NeighborStateOrMacInconsistent'
+                }
             }
-        }
-        catch {
-            $_ | Trace-Exception
-            $_ | Write-Error -ErrorAction Continue
-            $record.Result = 'UNKNOWN'
-            $record.ReasonCode = 'CollectionError'
-            $record.CollectionErrors += $_.Exception.Message
         }
 
-        if ($collectionErrors.Count -gt 0) {
+        if ($peerState.IncludeCollectionErrors -and $collectionErrors.Count -gt 0) {
             $record.CollectionErrors += $collectionErrors
         }
         $peerResults += [PSCustomObject]$record

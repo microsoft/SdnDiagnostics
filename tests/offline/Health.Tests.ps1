@@ -348,6 +348,49 @@ Describe 'Health - Gateway peer next-hop ARP' {
             }
         }
 
+        It "Falls back to a usable shorter prefix and stays unknown when an unassociated route could win" {
+            InModuleScope SdnDiag.Health {
+                $broadRoute = [PSCustomObject]@{ DestinationPrefix = '10.20.30.0/24'; NextHop = '192.0.2.1'; InterfaceIndex = 10; CompartmentId = 4; RouteMetric = 5; State = 'Alive' }
+                $hostRoute = [PSCustomObject]@{ DestinationPrefix = '10.20.30.44/32'; NextHop = '192.0.2.3'; InterfaceIndex = 12; CompartmentId = 4; RouteMetric = 1; State = 'Alive' }
+                $usableInterface = [PSCustomObject]@{ InterfaceIndex = 10; CompartmentId = 4; AddressFamily = 'IPv4'; InterfaceMetric = 10; ConnectionState = 'Connected' }
+                $disconnectedInterface = [PSCustomObject]@{ InterfaceIndex = 12; CompartmentId = 4; AddressFamily = 'IPv4'; InterfaceMetric = 1; ConnectionState = 'Disconnected' }
+
+                $fallback = Select-SdnGatewayIPv4Route -PeerIPAddress '10.20.30.44' -CompartmentId 4 `
+                    -Routes @($hostRoute, $broadRoute) -IPInterfaces @($usableInterface, $disconnectedInterface)
+                $fallback.Status | Should -Be 'Selected'
+                $fallback.SelectedRoute.DestinationPrefix | Should -Be '10.20.30.0/24'
+
+                $longerUnassociated = Select-SdnGatewayIPv4Route -PeerIPAddress '10.20.30.44' -CompartmentId 4 `
+                    -Routes @($hostRoute, $broadRoute) -IPInterfaces @($usableInterface)
+                $longerUnassociated.Status | Should -Be 'Unknown'
+                $longerUnassociated.ReasonCode | Should -Be 'RouteInterfaceAssociationUnavailable'
+
+                $tyingRoute = [PSCustomObject]@{ DestinationPrefix = '10.20.30.0/24'; NextHop = '192.0.2.4'; InterfaceIndex = 13; CompartmentId = 4; RouteMetric = 15; State = 'Alive' }
+                $tie = Select-SdnGatewayIPv4Route -PeerIPAddress '10.20.30.44' -CompartmentId 4 `
+                    -Routes @($broadRoute, $tyingRoute) -IPInterfaces @($usableInterface)
+                $tie.Status | Should -Be 'Unknown'
+                $tie.ReasonCode | Should -Be 'RouteInterfaceAssociationUnavailable'
+
+                $tyingRoute.RouteMetric = 16
+                $cannotWin = Select-SdnGatewayIPv4Route -PeerIPAddress '10.20.30.44' -CompartmentId 4 `
+                    -Routes @($broadRoute, $tyingRoute) -IPInterfaces @($usableInterface)
+                $cannotWin.Status | Should -Be 'Selected'
+                $cannotWin.SelectedRoute.NextHop | Should -Be '192.0.2.1'
+
+                $hostRoute.State = 'Dead'
+                $deadUnassociated = Select-SdnGatewayIPv4Route -PeerIPAddress '10.20.30.44' -CompartmentId 4 `
+                    -Routes @($hostRoute, $broadRoute) -IPInterfaces @($usableInterface)
+                $deadUnassociated.Status | Should -Be 'Selected'
+                $deadUnassociated.SelectedRoute.DestinationPrefix | Should -Be '10.20.30.0/24'
+
+                $disconnectedBroadInterface = [PSCustomObject]@{ InterfaceIndex = 10; CompartmentId = 4; AddressFamily = 'IPv4'; InterfaceMetric = 10; ConnectionState = 'Disconnected' }
+                $noUsable = Select-SdnGatewayIPv4Route -PeerIPAddress '10.20.30.44' -CompartmentId 4 `
+                    -Routes @($broadRoute) -IPInterfaces @($disconnectedBroadInterface)
+                $noUsable.Status | Should -Be 'Unknown'
+                $noUsable.ReasonCode | Should -Be 'NoUsableRoute'
+            }
+        }
+
         It "Fails only after repeated unresolved observations for the selected off-link next hop" {
             InModuleScope SdnDiag.Health {
                 function Get-RemoteAccessRoutingDomain { [CmdletBinding()] param() }
@@ -382,6 +425,11 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 $Global:PesterGatewayDomainStatus = 'Enabled'
                 $Global:PesterGatewayPeerCount = 1
                 $Global:PesterGatewayNeighborReadCount = 0
+                $Global:PesterGatewayNeighborStateSequence = $null
+                $Global:PesterGatewayRouteReadCount = 0
+                $Global:PesterGatewayRouteChangeAfter = 0
+                $Global:PesterGatewaySleepCount = 0
+                Mock Start-Sleep { $Global:PesterGatewaySleepCount++ }
                 Mock Get-Command {
                     if ($Name -eq 'Get-BgpPeer') {
                         return [PSCustomObject]@{ Parameters = @{ AllRoutingDomains = $true } }
@@ -425,13 +473,20 @@ Describe 'Health - Gateway peer next-hop ARP' {
                     [PSCustomObject]@{ InterfaceIndex = 10; MediaType = $Global:PesterGatewayMediaType }
                 }
                 Mock Get-NetRoute {
+                    $Global:PesterGatewayRouteReadCount++
                     [PSCustomObject]@{ DestinationPrefix = '10.20.30.0/24'; NextHop = $Global:PesterGatewayNextHop; InterfaceIndex = 10; CompartmentId = 4; RouteMetric = 5; State = 'Alive' }
+                    if ($Global:PesterGatewayRouteChangeAfter -gt 0 -and $Global:PesterGatewayRouteReadCount -gt $Global:PesterGatewayRouteChangeAfter) {
+                        [PSCustomObject]@{ DestinationPrefix = '10.20.30.45/32'; NextHop = '192.0.2.2'; InterfaceIndex = 10; CompartmentId = 4; RouteMetric = 5; State = 'Alive' }
+                    }
                 }
                 Mock Get-NetNeighbor {
                     if ($Global:PesterGatewayNeighborState) {
                         $Global:PesterGatewayNeighborReadCount++
                         $neighborAddress = if ($Global:PesterGatewayNextHop -eq '0.0.0.0') { '10.20.30.44' } else { $Global:PesterGatewayNextHop }
-                        $state = if ($Global:PesterGatewayPeerCount -gt 1 -and $Global:PesterGatewayNeighborReadCount -gt 3) { 'Reachable' } else { $Global:PesterGatewayNeighborState }
+                        $state = if ($Global:PesterGatewayNeighborStateSequence) {
+                            $Global:PesterGatewayNeighborStateSequence[[math]::Min($Global:PesterGatewayNeighborReadCount, $Global:PesterGatewayNeighborStateSequence.Count) - 1]
+                        }
+                        else { $Global:PesterGatewayNeighborState }
                         [PSCustomObject]@{ IPAddress = $neighborAddress; State = $state; LinkLayerAddress = '00:11:22:33:44:55' }
                     }
                 }
@@ -445,12 +500,38 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 $result.Properties[0].EgressSourceAddresses | Should -Contain '192.0.2.10'
                 $result.Properties[0].BgpLocalInterfaceIndex | Should -Be 5
 
+                # Two peers share one next hop that recovers between rounds; both see the same fresh observation.
                 $Global:PesterGatewayPeerCount = 2
                 $Global:PesterGatewayNeighborReadCount = 0
-                $recoveryResult = Test-SdnGatewayPeerNextHopArp -SampleCount 3 -SampleIntervalSeconds 0 -SettlingPeriodSeconds 0
-                $recoveryResult.Properties[0].Result | Should -Be 'FAIL'
-                $recoveryResult.Properties[1].Result | Should -Be 'PASS'
-                $Global:PesterGatewayNeighborReadCount | Should -Be 6
+                $Global:PesterGatewayRouteReadCount = 0
+                $Global:PesterGatewaySleepCount = 0
+                $Global:PesterGatewayNeighborStateSequence = @('Unreachable', 'Reachable', 'Reachable')
+                $recoveryResult = Test-SdnGatewayPeerNextHopArp -SampleCount 3 -SampleIntervalSeconds 1 -SettlingPeriodSeconds 1
+                $Global:PesterGatewaySleepCount | Should -Be 3
+                $Global:PesterGatewayNeighborReadCount | Should -Be 3
+                $Global:PesterGatewayRouteReadCount | Should -Be 6
+                foreach ($peerResult in $recoveryResult.Properties) {
+                    $peerResult.Result | Should -Be 'WARNING'
+                    $peerResult.ReasonCode | Should -Be 'TransientOrMixedUnresolvedNeighbor'
+                    @($peerResult.SampleHistoryUtc.State) | Should -Be @('Unreachable', 'Reachable', 'Reachable')
+                }
+                [object]::ReferenceEquals($recoveryResult.Properties[0].SampleHistoryUtc[1], $recoveryResult.Properties[1].SampleHistoryUtc[1]) | Should -BeTrue
+                $Global:PesterGatewayNeighborStateSequence = $null
+
+                # A route change for one peer ends only that peer's sampling; the other keeps its own history and verdict.
+                $Global:PesterGatewayNeighborReadCount = 0
+                $Global:PesterGatewayRouteReadCount = 0
+                $Global:PesterGatewayRouteChangeAfter = 2
+                $routeChangeResult = Test-SdnGatewayPeerNextHopArp -SampleCount 3 -SampleIntervalSeconds 0 -SettlingPeriodSeconds 0
+                $routeChangeResult.Properties[0].Result | Should -Be 'FAIL'
+                $routeChangeResult.Properties[0].ReasonCode | Should -Be 'PersistentUnresolvedNextHop'
+                $routeChangeResult.Properties[0].SampleHistoryUtc.Count | Should -Be 3
+                $routeChangeResult.Properties[1].Result | Should -Be 'UNKNOWN'
+                $routeChangeResult.Properties[1].ReasonCode | Should -Be 'AssociationChangedDuringSampling'
+                $routeChangeResult.Properties[1].SampleHistoryUtc.Count | Should -Be 1
+                $Global:PesterGatewayRouteReadCount | Should -Be 5
+                $Global:PesterGatewayNeighborReadCount | Should -Be 3
+                $Global:PesterGatewayRouteChangeAfter = 0
 
                 $Global:PesterGatewayPeerCount = 1
                 $Global:PesterGatewayNeighborReadCount = 0
@@ -495,6 +576,10 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 Remove-Variable -Name PesterGatewayDomainStatus -Scope Global
                 Remove-Variable -Name PesterGatewayPeerCount -Scope Global
                 Remove-Variable -Name PesterGatewayNeighborReadCount -Scope Global
+                Remove-Variable -Name PesterGatewayNeighborStateSequence -Scope Global
+                Remove-Variable -Name PesterGatewayRouteReadCount -Scope Global
+                Remove-Variable -Name PesterGatewayRouteChangeAfter -Scope Global
+                Remove-Variable -Name PesterGatewaySleepCount -Scope Global
             }
         }
     }
