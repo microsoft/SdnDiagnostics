@@ -1462,6 +1462,8 @@ function Test-SdnGatewayPeerNextHopArp {
             BgpLocalInterfaceIndex = $null
             BgpLocalInterfaceAlias = $null
             PeerConnectivityStatus = [string]$peer.ConnectivityStatus
+            PeerConnectivityStatusAtVerdict = $null
+            RoutingStatusAtVerdict = $null
             DestinationPrefix = $null
             RouteNextHop = $null
             RouteMetric = $null
@@ -1487,6 +1489,7 @@ function Test-SdnGatewayPeerNextHopArp {
             Peer = $peer
             Record = $record
             CompartmentId = $null
+            Domain = $null
             DomainExpectedActive = $false
             Prepared = $false
             Sampling = $false
@@ -1574,6 +1577,7 @@ function Test-SdnGatewayPeerNextHopArp {
             }
 
             $peerState.CompartmentId = [int]$compartment.CompartmentId
+            $peerState.Domain = $domain
             $peerState.DomainExpectedActive = $domain.RoutingStatus -match 'Enabled|Started|Running|Active'
             $peerState.Prepared = $true
             $peerState.Sampling = $true
@@ -1808,11 +1812,72 @@ function Test-SdnGatewayPeerNextHopArp {
 
                 $unresolved = @($states | Where-Object { $_ -in @('Incomplete', 'Unreachable') })
                 if ($SampleCount -ge 2 -and $sampleRecords.Count -eq $SampleCount -and $unresolved.Count -eq $SampleCount) {
-                    if ($peer.ConnectivityStatus -ieq 'Connected') {
+                    $failCandidate = $peerState.DomainExpectedActive -and $peer.ConnectivityStatus -match '^(Disconnected|NotConnected|Connecting|Idle)$'
+                    $refreshReason = $null
+                    if ($failCandidate) {
+                        # Peer and domain state were captured before sampling; confirm both are unchanged before declaring a failure.
+                        try {
+                            $refreshedPeers = @(
+                                Get-BgpPeer -RoutingDomain $peerState.Domain.RoutingDomain -ErrorAction Stop | Where-Object {
+                                    [string]$_.PeerName -eq [string]$peer.PeerName -and
+                                    [string]$_.PeerIPAddress -eq [string]$peer.PeerIPAddress
+                                }
+                            )
+                            if ($refreshedPeers.Count -ne 1) {
+                                $refreshReason = 'PeerStateChangedOrUnavailable'
+                            }
+                            else {
+                                $record.PeerConnectivityStatusAtVerdict = [string]$refreshedPeers[0].ConnectivityStatus
+                                if ($refreshedPeers[0].OperationMode -match 'Passive') {
+                                    $refreshReason = 'PeerOrDomainStateChangedDuringSampling'
+                                }
+                            }
+
+                            if ($null -eq $refreshReason) {
+                                $domainProviders = @([string]$peerState.Domain.DomainProvider -split ',')
+                                if ($domainProviders -contains 'Get-RemoteAccessRoutingDomain') {
+                                    $refreshedDomains = @(Get-RemoteAccessRoutingDomain -ErrorAction Stop)
+                                    $statusProperties = @('RoutingStatus')
+                                }
+                                else {
+                                    $refreshedDomains = @(Get-GatewayRoutingDomain -ErrorAction Stop)
+                                    $statusProperties = @('OperationalStatus', 'Status', 'RoutingStatus')
+                                }
+                                $refreshedDomains = @($refreshedDomains | Where-Object { [string]$_.RoutingDomain -ieq [string]$peerState.Domain.RoutingDomain })
+                                if ($refreshedDomains.Count -ne 1) {
+                                    $refreshReason = 'PeerStateChangedOrUnavailable'
+                                }
+                                else {
+                                    foreach ($statusProperty in $statusProperties) {
+                                        if ($null -ne $refreshedDomains[0].PSObject.Properties[$statusProperty]) {
+                                            $record.RoutingStatusAtVerdict = [string]$refreshedDomains[0].$statusProperty
+                                            break
+                                        }
+                                    }
+                                    if ($record.RoutingStatusAtVerdict -notmatch 'Enabled|Started|Running|Active' -or
+                                        $record.RoutingStatusAtVerdict -match 'Stopped|Disabled|Passive') {
+                                        $refreshReason = 'PeerOrDomainStateChangedDuringSampling'
+                                    }
+                                }
+                            }
+                        }
+                        catch {
+                            $_ | Trace-Exception
+                            $_ | Write-Error -ErrorAction Continue
+                            $record.CollectionErrors += $_.Exception.Message
+                            $refreshReason = 'PeerStateRefreshFailed'
+                        }
+                    }
+
+                    if ($refreshReason) {
+                        $record.Result = 'UNKNOWN'
+                        $record.ReasonCode = $refreshReason
+                    }
+                    elseif ($peer.ConnectivityStatus -ieq 'Connected' -or $record.PeerConnectivityStatusAtVerdict -ieq 'Connected') {
                         $record.Result = 'WARNING'
                         $record.ReasonCode = 'UnresolvedNeighborPeerReportedConnected'
                     }
-                    elseif ($peerState.DomainExpectedActive -and $peer.ConnectivityStatus -match '^(Disconnected|NotConnected|Connecting|Idle)$') {
+                    elseif ($failCandidate -and $record.PeerConnectivityStatusAtVerdict -match '^(Disconnected|NotConnected|Connecting|Idle)$') {
                         $record.Result = 'FAIL'
                         $record.ReasonCode = 'PersistentUnresolvedNextHop'
                         $record.Finding = "The selected IPv4 next-hop neighbor for BGP peer $($peer.PeerIPAddress) remains $($record.NeighborState) on interface $($record.InterfaceIndex) in compartment $($record.CompartmentId). This may block peer connectivity; local gateway state does not identify an upstream fault."

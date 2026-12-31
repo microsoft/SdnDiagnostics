@@ -429,6 +429,9 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 $Global:PesterGatewayRouteReadCount = 0
                 $Global:PesterGatewayRouteChangeAfter = 0
                 $Global:PesterGatewaySleepCount = 0
+                $Global:PesterGatewayRefreshMode = $null
+                $Global:PesterGatewayDomainReadCount = 0
+                $Global:PesterGatewayRefreshedDomainStatus = $null
                 Mock Start-Sleep { $Global:PesterGatewaySleepCount++ }
                 Mock Get-Command {
                     if ($Name -eq 'Get-BgpPeer') {
@@ -437,19 +440,28 @@ Describe 'Health - Gateway peer next-hop ARP' {
                     return $null
                 }
                 Mock Get-RemoteAccessRoutingDomain {
-                    [PSCustomObject]@{ RoutingDomain = 'tenant-a'; RoutingDomainID = '11111111-1111-1111-1111-111111111111'; RoutingStatus = $Global:PesterGatewayDomainStatus }
+                    $Global:PesterGatewayDomainReadCount++
+                    $status = if ($Global:PesterGatewayDomainReadCount -gt 1 -and $Global:PesterGatewayRefreshedDomainStatus) { $Global:PesterGatewayRefreshedDomainStatus } else { $Global:PesterGatewayDomainStatus }
+                    [PSCustomObject]@{ RoutingDomain = 'tenant-a'; RoutingDomainID = '11111111-1111-1111-1111-111111111111'; RoutingStatus = $status }
                 }
                 Mock Get-NetCompartment {
                     [PSCustomObject]@{ CompartmentId = 4; CompartmentGuid = '{11111111-1111-1111-1111-111111111111}'; CompartmentDescription = 'tenant-a' }
                 }
                 Mock Get-BgpPeer {
+                    if ($PesterBoundParameters.ContainsKey('RoutingDomain') -and $Global:PesterGatewayRefreshMode) {
+                        switch ($Global:PesterGatewayRefreshMode) {
+                            'Error' { throw 'BGP provider unavailable' }
+                            'Missing' { return }
+                        }
+                    }
+                    $connectivity = if ($PesterBoundParameters.ContainsKey('RoutingDomain') -and $Global:PesterGatewayRefreshMode -eq 'Connected') { 'Connected' } else { 'Disconnected' }
                     1..$Global:PesterGatewayPeerCount | ForEach-Object {
                         [PSCustomObject]@{
                             RoutingDomain = 'tenant-a'
                             PeerName = "peer-$_"
                             PeerIPAddress = "10.20.30.$(43 + $_)"
                             LocalIPAddress = '10.20.30.1'
-                            ConnectivityStatus = 'Disconnected'
+                            ConnectivityStatus = $connectivity
                             OperationMode = 'Active'
                         }
                     }
@@ -499,6 +511,28 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 $result.Properties[0].ReasonCode | Should -Be 'PersistentUnresolvedNextHop'
                 $result.Properties[0].EgressSourceAddresses | Should -Contain '192.0.2.10'
                 $result.Properties[0].BgpLocalInterfaceIndex | Should -Be 5
+                $result.Properties[0].PeerConnectivityStatusAtVerdict | Should -Be 'Disconnected'
+                $result.Properties[0].RoutingStatusAtVerdict | Should -Be 'Enabled'
+
+                # Peer and domain state are refreshed before FAIL; changed or unavailable state is not a persistent failure.
+                $refreshCases = @(
+                    @{ Mode = 'Connected'; DomainStatus = $null; Result = 'WARNING'; Reason = 'UnresolvedNeighborPeerReportedConnected' }
+                    @{ Mode = 'Missing'; DomainStatus = $null; Result = 'UNKNOWN'; Reason = 'PeerStateChangedOrUnavailable' }
+                    @{ Mode = 'Error'; DomainStatus = $null; Result = 'UNKNOWN'; Reason = 'PeerStateRefreshFailed' }
+                    @{ Mode = $null; DomainStatus = 'Disabled'; Result = 'UNKNOWN'; Reason = 'PeerOrDomainStateChangedDuringSampling' }
+                )
+                foreach ($case in $refreshCases) {
+                    $Global:PesterGatewayRefreshMode = $case.Mode
+                    $Global:PesterGatewayRefreshedDomainStatus = $case.DomainStatus
+                    $Global:PesterGatewayDomainReadCount = 0
+                    $refreshResult = Test-SdnGatewayPeerNextHopArp -SampleCount 3 -SampleIntervalSeconds 0 -SettlingPeriodSeconds 0 -ErrorAction SilentlyContinue
+                    $refreshResult.Properties[0].Result | Should -Be $case.Result
+                    $refreshResult.Properties[0].ReasonCode | Should -Be $case.Reason
+                    $refreshResult.Properties[0].SampleHistoryUtc.Count | Should -Be 3
+                    $refreshResult.Properties[0].PeerConnectivityStatus | Should -Be 'Disconnected'
+                }
+                $Global:PesterGatewayRefreshMode = $null
+                $Global:PesterGatewayRefreshedDomainStatus = $null
 
                 # Two peers share one next hop that recovers between rounds; both see the same fresh observation.
                 $Global:PesterGatewayPeerCount = 2
@@ -580,6 +614,46 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 Remove-Variable -Name PesterGatewayRouteReadCount -Scope Global
                 Remove-Variable -Name PesterGatewayRouteChangeAfter -Scope Global
                 Remove-Variable -Name PesterGatewaySleepCount -Scope Global
+                Remove-Variable -Name PesterGatewayRefreshMode -Scope Global
+                Remove-Variable -Name PesterGatewayDomainReadCount -Scope Global
+                Remove-Variable -Name PesterGatewayRefreshedDomainStatus -Scope Global
+            }
+        }
+
+        It "Debug-SdnGateway forwards sampling parameters and rolls up FAIL > WARNING > UNKNOWN > PASS" {
+            InModuleScope SdnDiag.Health {
+                Mock Confirm-IsRasGateway { }
+                Mock Get-SdnModuleConfiguration -RemoveParameterType Role {
+                    [PSCustomObject]@{ properties = [PSCustomObject]@{ services = @{ RemoteAccess = @{} } } }
+                }
+                $Global:PesterGatewayRollup = @{}
+                foreach ($testName in @('Test-SdnNonSelfSignedCertificateInTrustedRootStore', 'Test-SdnDiagnosticsCleanupTaskEnabled',
+                        'Test-SdnAdapterPerformanceSetting', 'Test-SdnGatewayRemoteAccessCimClass', 'Test-SdnGatewayPeerNextHopArp', 'Test-SdnServiceState')) {
+                    $Global:PesterGatewayRollup[$testName] = 'PASS'
+                    Mock $testName ([scriptblock]::Create("[PSCustomObject]@{ Name = '$testName'; Result = `$Global:PesterGatewayRollup['$testName'] }"))
+                }
+
+                $report = Debug-SdnGateway -PeerNeighborSampleCount 4 -PeerNeighborSampleIntervalSeconds 7 -PeerNeighborSettlingPeriodSeconds 9
+                $report.Result | Should -Be 'PASS'
+                Should -Invoke Test-SdnGatewayPeerNextHopArp -Times 1 -Exactly -ParameterFilter {
+                    $SampleCount -eq 4 -and $SampleIntervalSeconds -eq 7 -and $SettlingPeriodSeconds -eq 9
+                }
+
+                $Global:PesterGatewayRollup['Test-SdnGatewayPeerNextHopArp'] = 'UNKNOWN'
+                (Debug-SdnGateway).Result | Should -Be 'UNKNOWN'
+
+                $Global:PesterGatewayRollup['Test-SdnAdapterPerformanceSetting'] = 'WARNING'
+                (Debug-SdnGateway).Result | Should -Be 'WARNING'
+
+                $Global:PesterGatewayRollup['Test-SdnAdapterPerformanceSetting'] = 'FAIL'
+                $Global:PesterGatewayRollup['Test-SdnServiceState'] = 'WARNING'
+                (Debug-SdnGateway).Result | Should -Be 'FAIL'
+
+                $Global:PesterGatewayRollup['Test-SdnAdapterPerformanceSetting'] = 'PASS'
+                $Global:PesterGatewayRollup['Test-SdnGatewayPeerNextHopArp'] = 'FAIL'
+                $Global:PesterGatewayRollup['Test-SdnNonSelfSignedCertificateInTrustedRootStore'] = 'WARNING'
+                (Debug-SdnGateway).Result | Should -Be 'FAIL'
+                Remove-Variable -Name PesterGatewayRollup -Scope Global
             }
         }
     }
