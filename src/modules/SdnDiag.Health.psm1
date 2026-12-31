@@ -1610,25 +1610,53 @@ function Test-SdnGatewayPeerNextHopArp {
         }
 
         $neighborObservations = @{}
+        $compartmentInventories = @{}
         foreach ($peerState in $activeStates) {
             $peer = $peerState.Peer
             $record = $peerState.Record
             $compartmentId = $peerState.CompartmentId
             try {
-                $routes = @(
-                    Get-NetRoute -AddressFamily IPv4 -CompartmentId $compartmentId `
-                        -PolicyStore ActiveStore -ErrorAction Stop
-                )
-                $ipInterfaces = @(
-                    Get-NetIPInterface -AddressFamily IPv4 -CompartmentId $compartmentId -ErrorAction Stop
-                )
+                # Inventories are shared by peers in the same compartment within a round and refreshed every round.
+                if (-not $compartmentInventories.ContainsKey($compartmentId)) {
+                    try {
+                        $compartmentInventories[$compartmentId] = @{
+                            Routes = @(
+                                Get-NetRoute -AddressFamily IPv4 -CompartmentId $compartmentId `
+                                    -PolicyStore ActiveStore -ErrorAction Stop
+                            )
+                            IPInterfaces = @(
+                                Get-NetIPInterface -AddressFamily IPv4 -CompartmentId $compartmentId -ErrorAction Stop
+                            )
+                            Error = $null
+                        }
+                    }
+                    catch {
+                        $_ | Trace-Exception
+                        $_ | Write-Error -ErrorAction Continue
+                        $compartmentInventories[$compartmentId] = @{ Routes = @(); IPInterfaces = @(); Error = $_.Exception.Message }
+                    }
+                }
+                $inventory = $compartmentInventories[$compartmentId]
+                if ($null -ne $inventory.Error) {
+                    $record.CollectionErrors += $inventory.Error
+                    $peerState.CollectionFailed = $true
+                    $peerState.Sampling = $false
+                    continue
+                }
+
                 $selection = Select-SdnGatewayIPv4Route -PeerIPAddress $peer.PeerIPAddress `
-                    -CompartmentId $compartmentId -Routes $routes -IPInterfaces $ipInterfaces
+                    -CompartmentId $compartmentId -Routes $inventory.Routes -IPInterfaces $inventory.IPInterfaces
                 $record.RouteSelectionStatus = $selection.Status
                 $record.CandidatePaths = $selection.CandidatePaths
 
                 if ($selection.Status -ne 'Selected') {
-                    $peerState.RouteFailure = [string]$selection.ReasonCode
+                    # A route that was selected in an earlier round and is no longer selectable is a changed association.
+                    if ($null -ne $peerState.RouteKey) {
+                        $peerState.PathChanged = $true
+                    }
+                    else {
+                        $peerState.RouteFailure = [string]$selection.ReasonCode
+                    }
                     $peerState.Sampling = $false
                     continue
                 }

@@ -428,6 +428,8 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 $Global:PesterGatewayNeighborStateSequence = $null
                 $Global:PesterGatewayRouteReadCount = 0
                 $Global:PesterGatewayRouteChangeAfter = 0
+                $Global:PesterGatewayRouteMissingAfter = $null
+                $Global:PesterGatewayInterfaceInventoryReadCount = 0
                 $Global:PesterGatewaySleepCount = 0
                 $Global:PesterGatewayRefreshMode = $null
                 $Global:PesterGatewayDomainReadCount = 0
@@ -479,6 +481,7 @@ Describe 'Health - Gateway peer next-hop ARP' {
                     if ($PesterBoundParameters.ContainsKey('AssociatedRoute')) {
                         return [PSCustomObject]@{ CompartmentId = 4; InterfaceIndex = 10; InterfaceAlias = 'DVLAB-GW-Uplink'; AddressFamily = 'IPv4'; InterfaceMetric = 10; ConnectionState = 'Connected'; ProtocolIFType = $Global:PesterGatewayProtocolIFType; NeighborDiscoverySupported = $Global:PesterGatewayNeighborDiscoverySupported }
                     }
+                    $Global:PesterGatewayInterfaceInventoryReadCount++
                     return [PSCustomObject]@{ CompartmentId = 4; InterfaceIndex = 10; AddressFamily = 'IPv4'; InterfaceMetric = 10; ConnectionState = 'Connected'; ProtocolIFType = 4096; NeighborDiscoverySupported = $true }
                 }
                 Mock Get-NetAdapter {
@@ -486,6 +489,7 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 }
                 Mock Get-NetRoute {
                     $Global:PesterGatewayRouteReadCount++
+                    if ($null -ne $Global:PesterGatewayRouteMissingAfter -and $Global:PesterGatewayRouteReadCount -gt $Global:PesterGatewayRouteMissingAfter) { return }
                     [PSCustomObject]@{ DestinationPrefix = '10.20.30.0/24'; NextHop = $Global:PesterGatewayNextHop; InterfaceIndex = 10; CompartmentId = 4; RouteMetric = 5; State = 'Alive' }
                     if ($Global:PesterGatewayRouteChangeAfter -gt 0 -and $Global:PesterGatewayRouteReadCount -gt $Global:PesterGatewayRouteChangeAfter) {
                         [PSCustomObject]@{ DestinationPrefix = '10.20.30.45/32'; NextHop = '192.0.2.2'; InterfaceIndex = 10; CompartmentId = 4; RouteMetric = 5; State = 'Alive' }
@@ -538,12 +542,15 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 $Global:PesterGatewayPeerCount = 2
                 $Global:PesterGatewayNeighborReadCount = 0
                 $Global:PesterGatewayRouteReadCount = 0
+                $Global:PesterGatewayInterfaceInventoryReadCount = 0
                 $Global:PesterGatewaySleepCount = 0
                 $Global:PesterGatewayNeighborStateSequence = @('Unreachable', 'Reachable', 'Reachable')
                 $recoveryResult = Test-SdnGatewayPeerNextHopArp -SampleCount 3 -SampleIntervalSeconds 1 -SettlingPeriodSeconds 1
                 $Global:PesterGatewaySleepCount | Should -Be 3
                 $Global:PesterGatewayNeighborReadCount | Should -Be 3
-                $Global:PesterGatewayRouteReadCount | Should -Be 6
+                # Route and interface inventories are read once per compartment per round, not once per peer.
+                $Global:PesterGatewayRouteReadCount | Should -Be 3
+                $Global:PesterGatewayInterfaceInventoryReadCount | Should -Be 3
                 foreach ($peerResult in $recoveryResult.Properties) {
                     $peerResult.Result | Should -Be 'WARNING'
                     $peerResult.ReasonCode | Should -Be 'TransientOrMixedUnresolvedNeighbor'
@@ -555,7 +562,7 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 # A route change for one peer ends only that peer's sampling; the other keeps its own history and verdict.
                 $Global:PesterGatewayNeighborReadCount = 0
                 $Global:PesterGatewayRouteReadCount = 0
-                $Global:PesterGatewayRouteChangeAfter = 2
+                $Global:PesterGatewayRouteChangeAfter = 1
                 $routeChangeResult = Test-SdnGatewayPeerNextHopArp -SampleCount 3 -SampleIntervalSeconds 0 -SettlingPeriodSeconds 0
                 $routeChangeResult.Properties[0].Result | Should -Be 'FAIL'
                 $routeChangeResult.Properties[0].ReasonCode | Should -Be 'PersistentUnresolvedNextHop'
@@ -563,9 +570,29 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 $routeChangeResult.Properties[1].Result | Should -Be 'UNKNOWN'
                 $routeChangeResult.Properties[1].ReasonCode | Should -Be 'AssociationChangedDuringSampling'
                 $routeChangeResult.Properties[1].SampleHistoryUtc.Count | Should -Be 1
-                $Global:PesterGatewayRouteReadCount | Should -Be 5
+                $Global:PesterGatewayRouteReadCount | Should -Be 3
                 $Global:PesterGatewayNeighborReadCount | Should -Be 3
                 $Global:PesterGatewayRouteChangeAfter = 0
+
+                # A route that disappears after samples were recorded is a changed association, not RouteMissing.
+                $Global:PesterGatewayRouteReadCount = 0
+                $Global:PesterGatewayRouteMissingAfter = 1
+                $routeLostResult = Test-SdnGatewayPeerNextHopArp -SampleCount 3 -SampleIntervalSeconds 0 -SettlingPeriodSeconds 0
+                foreach ($peerResult in $routeLostResult.Properties) {
+                    $peerResult.Result | Should -Be 'UNKNOWN'
+                    $peerResult.ReasonCode | Should -Be 'AssociationChangedDuringSampling'
+                    $peerResult.RouteSelectionStatus | Should -Be 'RouteMissing'
+                    $peerResult.SampleHistoryUtc.Count | Should -Be 1
+                    $peerResult.DestinationPrefix | Should -Be '10.20.30.0/24'
+                }
+
+                $Global:PesterGatewayRouteReadCount = 0
+                $Global:PesterGatewayRouteMissingAfter = 0
+                $noRouteResult = Test-SdnGatewayPeerNextHopArp -SampleCount 3 -SampleIntervalSeconds 0 -SettlingPeriodSeconds 0
+                $noRouteResult.Result | Should -Be 'FAIL'
+                $noRouteResult.Properties[0].ReasonCode | Should -Be 'RouteMissing'
+                $noRouteResult.Properties[0].SampleHistoryUtc.Count | Should -Be 0
+                $Global:PesterGatewayRouteMissingAfter = $null
 
                 $Global:PesterGatewayPeerCount = 1
                 $Global:PesterGatewayNeighborReadCount = 0
@@ -613,6 +640,8 @@ Describe 'Health - Gateway peer next-hop ARP' {
                 Remove-Variable -Name PesterGatewayNeighborStateSequence -Scope Global
                 Remove-Variable -Name PesterGatewayRouteReadCount -Scope Global
                 Remove-Variable -Name PesterGatewayRouteChangeAfter -Scope Global
+                Remove-Variable -Name PesterGatewayRouteMissingAfter -Scope Global
+                Remove-Variable -Name PesterGatewayInterfaceInventoryReadCount -Scope Global
                 Remove-Variable -Name PesterGatewaySleepCount -Scope Global
                 Remove-Variable -Name PesterGatewayRefreshMode -Scope Global
                 Remove-Variable -Name PesterGatewayDomainReadCount -Scope Global
